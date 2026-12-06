@@ -1,0 +1,97 @@
+name: Build Release APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # 1) Auto-unzip: if a .zip is in the repo root, extract it and find the project inside.
+      #    If no zip is found, the repo itself is used as the project.
+      - name: Unzip project
+        run: |
+          ZIP=$(ls -1 *.zip 2>/dev/null | head -n1 || true)
+          if [ -n "$ZIP" ]; then
+            echo "Found zip: $ZIP"
+            mkdir -p work
+            unzip -q -o "$ZIP" -d work
+            SETTINGS=$(find work -name settings.gradle | head -n1)
+            ROOT=$(dirname "$SETTINGS")
+          else
+            ROOT="."
+          fi
+          echo "Project root: $ROOT"
+          test -f "$ROOT/settings.gradle"
+          echo "ROOT=$ROOT" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install NDK and CMake
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager --install "ndk;26.1.10909125" "cmake;3.22.1"
+
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.4'
+
+      # 2) Signing key: uses repo secrets if you set them, otherwise creates one automatically.
+      #    (Secrets: KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD)
+      - name: Prepare signing key
+        env:
+          KS_B64: ${{ secrets.KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KS_KEYPASS: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          KS="$RUNNER_TEMP/release.jks"
+          if [ -n "$KS_B64" ]; then
+            echo "$KS_B64" | base64 -d > "$KS"
+            PASS="$KS_PASS"; ALIAS="$KS_ALIAS"; KPASS="$KS_KEYPASS"
+          else
+            PASS="brpass123"; ALIAS="br"; KPASS="brpass123"
+            keytool -genkeypair -v -keystore "$KS" -storepass "$PASS" -alias "$ALIAS" \
+              -keypass "$KPASS" -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=BattleRoyale, O=Game, C=BD"
+          fi
+          {
+            echo "KEYSTORE_PATH=$KS"
+            echo "KEYSTORE_PASSWORD=$PASS"
+            echo "KEY_ALIAS=$ALIAS"
+            echo "KEY_PASSWORD=$KPASS"
+            echo "BUILD_NUMBER=${{ github.run_number }}"
+          } >> "$GITHUB_ENV"
+
+      # 3) Optimized release build (-O3 native code, signed APK)
+      - name: Build release APK
+        working-directory: ${{ env.ROOT }}
+        run: gradle assembleRelease --no-daemon
+
+      - name: Collect APK
+        run: |
+          mkdir -p dist
+          cp "$ROOT"/app/build/outputs/apk/release/*.apk dist/BattleRoyale-release.apk
+          ls -lh dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BattleRoyale-release-apk
+          path: dist/BattleRoyale-release.apk
+
+      # 4) Publish to GitHub Releases automatically
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Battle Royale build #${{ github.run_number }}
+          files: dist/BattleRoyale-release.apk
